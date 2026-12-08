@@ -92,7 +92,7 @@ class TransportConfig:
         Default False preserves existing single-USB behavior.
     :type enable_reconnect: bool
     :param max_reconnect_attempts: Maximum number of reconnect attempts
-        before giving up.  Default 5.
+        before giving up.  Default 5; ``0`` means retry forever.
     :type max_reconnect_attempts: int
     :param configured_hgi_id: Manually configured HGI device ID for
         devices that cannot be queried via ``!I`` or ``_PUZZ`` (e.g.

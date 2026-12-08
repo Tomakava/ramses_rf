@@ -139,6 +139,32 @@ async def test_engine_start_serial(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kwargs", "enable", "limit"),
+    [
+        ({}, False, 5),  # defaults unchanged
+        ({"enable_reconnect": True, "max_reconnect_attempts": 0}, True, 0),
+    ],
+)
+@patch("ramses_tx.engine.transport_factory", new_callable=AsyncMock)
+async def test_engine_start_passes_reconnect_config(
+    mock_factory: AsyncMock, kwargs: dict[str, Any], enable: bool, limit: int
+) -> None:
+    # EngineConfig reconnect settings reach the TransportConfig
+    engine = Engine(
+        config=EngineConfig(port_name="/dev/null", **kwargs),
+    )
+    mock_factory.return_value = MagicMock()
+    engine._protocol.wait_for_connection_made = AsyncMock()
+
+    await engine.start()
+
+    config = mock_factory.call_args.kwargs["config"]
+    assert config.enable_reconnect is enable
+    assert config.max_reconnect_attempts == limit
+
+
+@pytest.mark.asyncio
 @patch("ramses_tx.engine.transport_factory", new_callable=AsyncMock)
 async def test_engine_start_file(mock_factory: AsyncMock) -> None:
     # Starting via file forces wait_for_connection_lost up to 86400

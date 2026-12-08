@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import itertools
 import logging
 import re
 from collections.abc import Callable, Coroutine, Iterable
@@ -88,6 +89,10 @@ _SIGNATURE_MAX_SECS: Final[int] = 3
 # The ID is class:id, both read from EEPROM — no RF needed.
 _EVOFW3_ID_RE: Final[re.Pattern[str]] = re.compile(r"^#\s*(18):(\d{6})\s*$")
 _ID_COMMAND_TIMEOUT: Final[float] = 2.0
+
+# With unlimited reconnect attempts, log only the first few at INFO/WARNING
+# so a long outage does not log a warning every 30 seconds.
+_RECONNECT_LOUD_ATTEMPTS: Final[int] = 5
 
 _DBG_DISABLE_DUTY_CYCLE_LIMIT: Final[bool] = False
 _DBG_FORCE_FRAME_LOGGING: Final[bool] = False
@@ -805,27 +810,41 @@ class PortTransport(_FullTransport):
         """Reconnect to the serial port with exponential backoff.
 
         Tries to reopen the port up to ``max_reconnect_attempts`` times
-        with exponential backoff (1s, 2s, 4s, 8s, 16s, capped at 30s).
-        On successful reopen, re-runs the signature probe.  Uses the
-        original port name (which may be a stable ``/dev/serial/by-id/``
-        path) so the same physical device is found after replug.
+        (forever when it is ``0``) with exponential backoff (1s, 2s, 4s,
+        8s, 16s, capped at 30s).  On successful reopen, re-runs the
+        signature probe.  Uses the original port name (which may be a
+        stable ``/dev/serial/by-id/`` path) so the same physical device
+        is found after replug.
         """
         backoff = 1.0
         max_backoff = 30.0
+        limit = self._max_reconnect_attempts
+        limit_str = str(limit) if limit else "unlimited"
         self._reconnecting = True
         try:
-            for attempt in range(1, self._max_reconnect_attempts + 1):
+            for attempt in itertools.count(1):
+                if limit and attempt > limit:
+                    break
                 await asyncio.sleep(backoff)
                 if self._closing:
                     return
-                _LOGGER.info(
-                    "PortTransport: reconnect attempt %d/%d to %s (backoff %.1fs)",
+                loud = attempt <= _RECONNECT_LOUD_ATTEMPTS
+                _LOGGER.log(
+                    logging.INFO if loud else logging.DEBUG,
+                    "PortTransport: reconnect attempt %d/%s to %s (backoff %.1fs)",
                     attempt,
-                    self._max_reconnect_attempts,
+                    limit_str,
                     redact_url(self._port_name),
                     backoff,
                 )
-                # Reset connection state for a fresh attempt
+                # Reset connection state for a fresh attempt.  A port
+                # opened by a failed attempt (HGI80 probe or signature
+                # wait) is closed first, or it would stay open beside the
+                # new one; its connection_lost is ignored while this loop
+                # runs.
+                if self._serial_transport is not None:
+                    with contextlib.suppress(Exception):
+                        self._serial_transport.close()
                 self._serial_transport = None
                 self._init_fut = self._loop.create_future()
                 try:
@@ -837,12 +856,22 @@ class PortTransport(_FullTransport):
                     )
                     return
                 except Exception as err:
-                    _LOGGER.warning(
+                    _LOGGER.log(
+                        logging.WARNING if loud else logging.DEBUG,
                         "PortTransport: reconnect attempt %d to %s failed: %s",
                         attempt,
                         redact_url(self._port_name),
                         err,
                     )
+                    if attempt == _RECONNECT_LOUD_ATTEMPTS and (
+                        not limit or limit > attempt
+                    ):
+                        _LOGGER.warning(
+                            "PortTransport: still retrying %s every %.0fs at "
+                            "most; further attempts are logged at DEBUG",
+                            redact_url(self._port_name),
+                            max_backoff,
+                        )
                     backoff = min(backoff * 2, max_backoff)
         finally:
             self._reconnecting = False

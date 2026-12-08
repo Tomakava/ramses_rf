@@ -41,6 +41,12 @@ class EngineConfig:
     :type use_regex: dict[str, dict[str, str]]
     :param app_context: Optional application context object.
     :type app_context: Any | None
+    :param enable_reconnect: Reopen the serial port when the connection is
+        lost (e.g. after a USB replug or a network gateway reboot).
+    :type enable_reconnect: bool
+    :param max_reconnect_attempts: Number of reconnect attempts before
+        giving up; ``0`` means retry forever.
+    :type max_reconnect_attempts: int
     """
 
     port_name: str | None = None
@@ -57,3 +63,5 @@ class EngineConfig:
     evofw_flag: str | None = None
     use_regex: dict[str, dict[str, str]] = field(default_factory=dict)
     app_context: object | None = None
+    enable_reconnect: bool = False
+    max_reconnect_attempts: int = 5

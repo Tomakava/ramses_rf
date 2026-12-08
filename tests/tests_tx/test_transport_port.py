@@ -594,6 +594,108 @@ async def test_reconnect_loop_retries_failed_serial_open() -> None:
     transport._close()
 
 
+async def test_reconnect_loop_closes_port_after_failed_init() -> None:
+    """A port opened by a failed attempt is closed before the next one.
+
+    The port left open by the last attempt is closed when giving up.
+    """
+    transport = _get_transport()
+    transport._serial_transport = None
+    transport._max_reconnect_attempts = 2
+    opened: list[MagicMock] = []
+
+    async def open_then_fail_init() -> None:
+        port = MagicMock(spec=BaseSerialTransport)
+        opened.append(port)
+        transport._serial_transport = port  # the port opened...
+        raise TransportSerialError("no signature")  # ...init did not
+
+    with (
+        patch(
+            "ramses_tx.transport.port.asyncio.sleep", new_callable=AsyncMock
+        ),
+        patch.object(
+            transport, "_create_connection", side_effect=open_then_fail_init
+        ),
+    ):
+        await transport._reconnect_loop()
+
+    assert len(opened) == 2
+    for port in opened:
+        port.close.assert_called_once()
+    assert transport._closing is True  # gave up after 2 attempts
+
+
+async def test_reconnect_loop_unlimited_retries_past_default_limit(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """max_reconnect_attempts=0 keeps retrying until the port reopens."""
+    transport = _get_transport()
+    transport._serial_transport = None
+    transport._max_reconnect_attempts = 0
+    failures = 8  # more than the default limit of 5
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="ramses_tx.transport.port"),
+        patch(
+            "ramses_tx.transport.port.asyncio.sleep", new_callable=AsyncMock
+        ),
+        patch.object(
+            transport,
+            "_create_connection",
+            new_callable=AsyncMock,
+            side_effect=[SerialException("not connected")] * failures + [None],
+        ) as create_connection,
+    ):
+        await transport._reconnect_loop()
+
+    assert create_connection.await_count == failures + 1
+    assert transport._closing is False  # reconnected, not given up
+    assert transport._reconnecting is False
+    assert "reconnect attempt 1/unlimited" in caplog.text
+    assert "reconnected to" in caplog.text
+
+    # Only the first few failures are logged as warnings, then one notice.
+    failed = [r for r in caplog.records if "failed" in r.getMessage()]
+    assert [r.levelno for r in failed] == [logging.WARNING] * 5 + [
+        logging.DEBUG
+    ] * (failures - 5)
+    assert "further attempts are logged at DEBUG" in caplog.text
+    transport._close()
+
+
+async def test_reconnect_loop_unlimited_stops_when_closing() -> None:
+    """An unlimited reconnect loop ends when the transport is closed."""
+    transport = _get_transport()
+    transport._serial_transport = None
+    transport._max_reconnect_attempts = 0
+    calls = 0
+
+    async def fail_then_close() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 10:
+            transport._closing = True  # e.g. integration unloaded
+        raise SerialException("not connected")
+
+    with (
+        patch(
+            "ramses_tx.transport.port.asyncio.sleep", new_callable=AsyncMock
+        ),
+        patch.object(
+            transport, "_create_connection", side_effect=fail_then_close
+        ),
+        patch.object(transport, "_close") as close,
+    ):
+        await transport._reconnect_loop()
+
+    assert calls == 10
+    assert transport._reconnecting is False
+    close.assert_not_called()  # stopped by _closing, not by giving up
+    transport._closing = False
+    transport._close()
+
+
 async def test_reconnect_not_created_when_enable_reconnect_false() -> None:
     """connection_lost does full close when enable_reconnect=False.
 
