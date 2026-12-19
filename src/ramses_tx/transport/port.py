@@ -843,6 +843,10 @@ class PortTransport(_FullTransport):
                 self._init_fut = self._loop.create_future()
                 try:
                     await self._create_connection()
+                    if not self._port_is_open():
+                        raise exc.TransportSerialError(
+                            "Port closed during reconnect"
+                        )
                     _LOGGER.info(
                         "PortTransport: reconnected to %s on attempt %d",
                         redact_url(self._port_name),
@@ -875,6 +879,11 @@ class PortTransport(_FullTransport):
                 f"attempts to {redact_url(self._port_name)}"
             )
         )
+
+    def _port_is_open(self) -> bool:
+        """Return True if the serial port is open and not closing."""
+        port = self._serial_transport
+        return port is not None and not port.is_closing()
 
     async def _close_failed_port(self) -> None:
         """Close the port left open by a failed reconnect attempt.

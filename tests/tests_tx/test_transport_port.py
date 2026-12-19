@@ -634,6 +634,36 @@ async def test_reconnect_loop_closes_port_after_failed_init() -> None:
     assert transport._closing is True  # gave up after 2 attempts
 
 
+async def test_reconnect_loop_fails_attempt_on_closed_port() -> None:
+    """An attempt whose port closed during it counts as failed."""
+    transport = _get_transport()
+    transport._leaker_task.cancel()  # spins with asyncio.sleep mocked
+    transport._max_reconnect_attempts = 2
+    ports: list[MagicMock] = []
+
+    async def connect() -> None:
+        port = MagicMock(spec=BaseSerialTransport)
+        port.is_closing.return_value = not ports  # the first one dropped
+        port.wait_closed = AsyncMock()
+        ports.append(port)
+        transport._serial_transport = port
+
+    with (
+        patch(
+            "ramses_tx.transport.port.asyncio.sleep", new_callable=AsyncMock
+        ),
+        patch.object(transport, "_create_connection", side_effect=connect),
+    ):
+        await transport._reconnect_loop()
+
+    assert len(ports) == 2
+    ports[0].abort.assert_called_once()  # dropped port closed
+    ports[1].abort.assert_not_called()
+    assert transport._serial_transport is ports[1]
+    assert transport._closing is False  # reconnected on attempt 2
+    transport._close()
+
+
 async def test_close_failed_port_logs_slow_close(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
