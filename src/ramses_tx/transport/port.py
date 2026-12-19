@@ -88,6 +88,7 @@ _SIGNATURE_MAX_SECS: Final[int] = 3
 # The ID is class:id, both read from EEPROM — no RF needed.
 _EVOFW3_ID_RE: Final[re.Pattern[str]] = re.compile(r"^#\s*(18):(\d{6})\s*$")
 _ID_COMMAND_TIMEOUT: Final[float] = 2.0
+_FAILED_PORT_CLOSE_TIMEOUT: Final[float] = 1.0
 
 _DBG_DISABLE_DUTY_CYCLE_LIMIT: Final[bool] = False
 _DBG_FORCE_FRAME_LOGGING: Final[bool] = False
@@ -202,6 +203,7 @@ class _PortBridgeProtocol(asyncio.Protocol):
         :type port_transport: PortTransport
         """
         self._port_transport = port_transport
+        self._transport: BaseSerialTransport | None = None
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         """Handle connection made callback from serialx.
@@ -210,7 +212,16 @@ class _PortBridgeProtocol(asyncio.Protocol):
         :type transport: asyncio.BaseTransport
         """
         if isinstance(transport, BaseSerialTransport):
+            self._transport = transport
             self._port_transport._serial_transport = transport
+
+    def _is_current(self) -> bool:
+        """Return True if this bridge's port is the current one.
+
+        A port closed after a failed reconnect attempt is not; its late
+        callbacks are ignored.
+        """
+        return self._port_transport._serial_transport is self._transport
 
     def data_received(self, data: bytes) -> None:
         """Handle incoming serial data chunk.
@@ -218,7 +229,8 @@ class _PortBridgeProtocol(asyncio.Protocol):
         :param data: Raw byte chunk received from serial port.
         :type data: bytes
         """
-        self._port_transport._data_received(data)
+        if self._is_current():
+            self._port_transport._data_received(data)
 
     def connection_lost(self, exc: Exception | None) -> None:
         """Handle connection lost event from serialx.
@@ -226,7 +238,8 @@ class _PortBridgeProtocol(asyncio.Protocol):
         :param exc: The exception causing connection loss, or None.
         :type exc: Exception | None
         """
-        self._port_transport._connection_lost(exc)
+        if self._is_current():
+            self._port_transport._connection_lost(exc)
 
 
 class PortTransport(_FullTransport):
@@ -837,6 +850,7 @@ class PortTransport(_FullTransport):
                     )
                     return
                 except Exception as err:
+                    await self._close_failed_port()
                     _LOGGER.warning(
                         "PortTransport: reconnect attempt %d to %s failed: %s",
                         attempt,
@@ -861,6 +875,33 @@ class PortTransport(_FullTransport):
                 f"attempts to {redact_url(self._port_name)}"
             )
         )
+
+    async def _close_failed_port(self) -> None:
+        """Close the port left open by a failed reconnect attempt.
+
+        Otherwise it keeps its exclusive lock and the next attempt
+        cannot open the port.
+        """
+        port, self._serial_transport = self._serial_transport, None
+        if port is None:
+            return
+        with contextlib.suppress(Exception):
+            port.abort()
+        try:
+            # shield: a timeout must not cancel serialx's close future
+            await asyncio.wait_for(
+                asyncio.shield(port.wait_closed()),
+                timeout=_FAILED_PORT_CLOSE_TIMEOUT,
+            )
+        except TimeoutError:
+            _LOGGER.warning(
+                "PortTransport: %s not closed within %.0fs, the next "
+                "attempt may find it still locked",
+                redact_url(self._port_name),
+                _FAILED_PORT_CLOSE_TIMEOUT,
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
     def _packet_read(self, packet: Packet) -> None:
         if (

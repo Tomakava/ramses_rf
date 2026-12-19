@@ -594,6 +594,89 @@ async def test_reconnect_loop_retries_failed_serial_open() -> None:
     transport._close()
 
 
+async def test_reconnect_loop_closes_port_after_failed_init() -> None:
+    """A port left open by a failed attempt is closed.
+
+    Its connection_lost is not taken for a new connection loss.
+    """
+    transport = _get_transport()
+    transport._leaker_task.cancel()  # spins with asyncio.sleep mocked
+    transport._serial_transport = None
+    transport._max_reconnect_attempts = 2
+    transport._connection_lost = MagicMock()
+    opened: list[MagicMock] = []
+
+    async def open_then_fail_init() -> None:
+        port = MagicMock(spec=BaseSerialTransport)
+        bridge = _PortBridgeProtocol(transport)
+        port.abort.side_effect = lambda: bridge.connection_lost(None)
+        port.wait_closed = AsyncMock()
+        bridge.connection_made(port)  # the port opened...
+        opened.append(port)
+        raise TransportSerialError("no signature")  # ...init did not
+
+    with (
+        patch(
+            "ramses_tx.transport.port.asyncio.sleep", new_callable=AsyncMock
+        ),
+        patch.object(
+            transport, "_create_connection", side_effect=open_then_fail_init
+        ),
+    ):
+        await transport._reconnect_loop()
+
+    assert len(opened) == 2
+    for port in opened:
+        port.abort.assert_called_once()
+        port.wait_closed.assert_awaited_once()
+    assert transport._serial_transport is None
+    transport._connection_lost.assert_not_called()
+    assert transport._closing is True  # gave up after 2 attempts
+
+
+async def test_close_failed_port_logs_slow_close(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A close that does not finish in time is logged, not cancelled."""
+    transport = _get_transport()
+    port = MagicMock(spec=BaseSerialTransport)
+    closed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    port.wait_closed = MagicMock(return_value=closed)  # never resolved
+    _PortBridgeProtocol(transport).connection_made(port)
+
+    with patch("ramses_tx.transport.port._FAILED_PORT_CLOSE_TIMEOUT", 0.01):
+        await transport._close_failed_port()
+
+    port.abort.assert_called_once()
+    assert transport._serial_transport is None
+    assert "not closed within" in caplog.text
+    assert not closed.cancelled()  # serialx's close future is left alone
+    closed.set_result(None)
+    transport._close()
+
+
+async def test_bridge_ignores_stale_port() -> None:
+    """Callbacks from a port that was replaced are ignored."""
+    transport = _get_transport()
+    transport._connection_lost = MagicMock()
+    transport._data_received = MagicMock()
+    old = _PortBridgeProtocol(transport)
+    new = _PortBridgeProtocol(transport)
+
+    old.connection_made(MagicMock(spec=BaseSerialTransport))
+    new.connection_made(MagicMock(spec=BaseSerialTransport))
+    old.data_received(b"stale")  # e.g. closed after a failed attempt
+    old.connection_lost(None)
+    transport._data_received.assert_not_called()
+    transport._connection_lost.assert_not_called()
+
+    new.data_received(b"data")  # the current port
+    new.connection_lost(None)
+    transport._data_received.assert_called_once_with(b"data")
+    transport._connection_lost.assert_called_once_with(None)
+    transport._close()
+
+
 async def test_reconnect_not_created_when_enable_reconnect_false() -> None:
     """connection_lost does full close when enable_reconnect=False.
 
