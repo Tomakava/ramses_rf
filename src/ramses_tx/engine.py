@@ -121,6 +121,8 @@ class Engine:
 
         self._transport_constructor = transport_constructor
         self._app_context = self.config.app_context
+        self._enable_reconnect = self.config.enable_reconnect
+        self._max_reconnect_attempts = self.config.max_reconnect_attempts
 
         self._hgi_id = self.config.hgi_id
 
@@ -283,6 +285,8 @@ class Engine:
             evofw_flag=self._evofw_flag,
             use_regex=self._use_regex,
             app_context=self._app_context,
+            enable_reconnect=self._enable_reconnect,
+            max_reconnect_attempts=self._max_reconnect_attempts,
         )
 
         extra_info: dict[str, object] = {}
