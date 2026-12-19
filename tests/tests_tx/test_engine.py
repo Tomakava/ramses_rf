@@ -143,7 +143,7 @@ async def test_engine_start_serial(
     ("kwargs", "enable", "limit"),
     [
         ({}, False, 5),  # defaults
-        ({"enable_reconnect": True, "max_reconnect_attempts": 3}, True, 3),
+        ({"enable_reconnect": True, "max_reconnect_attempts": 0}, True, 0),
     ],
 )
 @patch("ramses_tx.engine.transport_factory", new_callable=AsyncMock)

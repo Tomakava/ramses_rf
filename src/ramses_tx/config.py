@@ -45,7 +45,7 @@ class EngineConfig:
         lost.
     :type enable_reconnect: bool
     :param max_reconnect_attempts: Number of reconnect attempts before
-        giving up.
+        giving up; ``0`` means retry forever.
     :type max_reconnect_attempts: int
     """
 
